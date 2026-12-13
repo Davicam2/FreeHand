@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import stat
+import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -76,6 +78,24 @@ def test_wrong_state_is_ignored_and_the_real_callback_still_completes(fake_auth)
         real(url)
     acct, _ = auth.login(store, port=0, open_browser=open_browser, notify=lambda s: None)
     assert acct["client_id"] == "oaiapp_test" and len(fake_auth.forms) == 1
+
+
+def test_waiting_for_the_browser_takes_short_waits_so_ctrl_c_gets_through_and_still_times_out(monkeypatch):
+    # On Windows Ctrl-C cannot interrupt a timed wait until it ends: one 600 s wait froze `freehand login`.
+    waits = []
+    real_wait = threading.Event.wait
+
+    def wait(self, timeout=None):
+        waits.append(timeout)
+        return real_wait(self, timeout)
+
+    monkeypatch.setattr(threading.Event, "wait", wait)
+    started = time.monotonic()
+    with pytest.raises(auth.AuthError, match="timed out"):
+        auth.login(auth.Store(), port=0, open_browser=lambda url: None, notify=lambda s: None, timeout=1.0)
+    assert time.monotonic() - started < 3
+    timed = [w for w in waits if w is not None]          # the callback server's own shutdown waits untimed
+    assert len(timed) >= 3 and all(w <= 0.25 for w in timed)
 
 
 def test_registration_without_issued_client_id_is_incomplete(fake_auth):
@@ -170,6 +190,7 @@ def test_a_chatgpt_sign_in_is_never_sent_to_another_address_or_over_a_named_key(
     assert not agent_mod.plan_signs({"provider": "anthropic", "auth": "auto"})
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows ignores mode bits; the profile folder's ACL keeps the home private")
 def test_the_home_is_private_to_its_owner_even_if_an_older_version_left_it_open(tmp_path, monkeypatch):
     fresh = tmp_path / "fresh"
     monkeypatch.setenv("FREEHAND_HOME", str(fresh))

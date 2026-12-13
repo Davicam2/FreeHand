@@ -362,8 +362,11 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
             import webbrowser
             open_browser = webbrowser.open
         open_browser(url)
-        if not cb.done.wait(timeout):
-            raise AuthError("timed out waiting for the browser sign-in")
+        # Short waits, not one long one: on Windows Ctrl-C cannot interrupt a timed wait until it ends.
+        deadline = time.monotonic() + timeout
+        while not cb.done.wait(min(0.25, max(0.0, deadline - time.monotonic()))):
+            if time.monotonic() >= deadline:
+                raise AuthError("timed out waiting for the browser sign-in")
         result = cb.result
     finally:
         cb.close()
