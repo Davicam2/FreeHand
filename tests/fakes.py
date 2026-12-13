@@ -136,6 +136,13 @@ def make_session(tmp_path: Path, url: str, **config) -> Path:
     return h
 
 
+def shell_cmd(*argv: object) -> str:
+    """*argv* as one command for the shell commands run in (Windows paths keep their backslashes in bash)."""
+    from freehand.runtime import osutil
+    line = " ".join(osutil.quote_shell_arg(str(a)) for a in argv)
+    return f"& {line}" if osutil.shell_kind() == "powershell" else line
+
+
 def py_cmd(code: str) -> str:
     """Run a Python snippet inside the shell commands run in (bash, or PowerShell on Windows without bash)."""
     from freehand.runtime import osutil

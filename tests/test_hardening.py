@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from fakes import FakeResponses, call, make_session, say, transcript
+from fakes import FakeResponses, call, make_session, say, shell_cmd, transcript
 from freehand import cli, hooks, mcp, server, session, stats
 from freehand.runtime import agent as runtime
 from freehand.runtime import shellenv, wsclient
@@ -78,8 +78,8 @@ def test_pre_and_post_bash_hooks_block_and_record(tmp_path):
         f"import json, sys\nopen({str(log_file)!r}, 'a').write(sys.stdin.read())\n"
     )
     session.save_setting("hooks", {
-        "pre_bash": [f"{sys.executable} {pre_script}"],
-        "post_bash": [f"{sys.executable} {post_script}"],
+        "pre_bash": [shell_cmd(sys.executable, pre_script)],
+        "post_bash": [shell_cmd(sys.executable, post_script)],
     })
     srv = FakeResponses([
         [call("bash", 1, command="echo forbidden")],
@@ -140,7 +140,7 @@ def test_a_blocking_hook_reason_comes_from_stdout_when_stderr_is_silent(tmp_path
     script = tmp_path / "refuse.py"
     script.write_text("import sys\nprint('refused on stdout')\nsys.exit(1)\n")
     monkeypatch.setattr(hooks, "configured",
-                        lambda event: [{"command": f"{sys.executable} {script}", "timeout_s": 5.0}])
+                        lambda event: [{"command": shell_cmd(sys.executable, script), "timeout_s": 5.0}])
     assert hooks.run_event("pre_bash", {"command": "echo hi"}, blocking=True) == "refused on stdout"
 
 
