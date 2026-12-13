@@ -137,13 +137,13 @@ def make_session(tmp_path: Path, url: str, **config) -> Path:
 
 
 def py_cmd(code: str) -> str:
-    """Run a Python snippet inside the platform shell (bash on POSIX, PowerShell on Windows)."""
+    """Run a Python snippet inside the shell commands run in (bash, or PowerShell on Windows without bash)."""
     from freehand.runtime import osutil
     encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
     runner = f"import base64; exec(compile(base64.b64decode({encoded!r}).decode('utf-8'), '<test>', 'exec'))"
     exe = osutil.quote_shell_arg(sys.executable)
     arg = osutil.quote_shell_arg(runner)
-    return f"& {exe} -c {arg}" if osutil.IS_WINDOWS else f"{exe} -c {arg}"
+    return f"& {exe} -c {arg}" if osutil.shell_kind() == "powershell" else f"{exe} -c {arg}"
 
 
 def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:

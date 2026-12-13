@@ -83,7 +83,7 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                 run_cwd = str(cwd) if cwd and cwd.is_dir() else None
                 if osutil.IS_WINDOWS:
                     argv, tmp_script = osutil.prepare_shell_command(spec["command"])
-                    job = osutil.create_process_job()
+                    job = osutil.create_shell_job()
                     try:
                         proc = subprocess.Popen(
                             argv, stdin=stdin, stdout=stdout, stderr=stderr, cwd=run_cwd,

@@ -191,7 +191,7 @@ class ConPtyProcess:
             _k32.CloseHandle(pi.hThread)
             self._hproc = pi.hProcess
             self.pid = int(pi.dwProcessId)
-            self._job = osutil.create_process_job()
+            self._job = osutil.create_shell_job()
             if self._job:
                 osutil.assign_process_job(self._job, self)  # type: ignore[arg-type]
         except BaseException:

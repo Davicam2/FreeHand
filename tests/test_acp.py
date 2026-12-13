@@ -13,15 +13,19 @@ import pytest
 
 from fakes import FakeResponses, call, pid_alive, say
 from freehand import session
-from freehand.runtime.osutil import IS_WINDOWS
+from freehand.runtime.osutil import IS_WINDOWS, shell_kind
 
-# The shell is PowerShell on Windows: its `>` writes UTF-16, and Windows PowerShell drops the quotes inside arguments.
-WRITE_FILE = ("[IO.File]::WriteAllText('result.txt', 'acp-demo'); [Console]::Out.Write('running')" if IS_WINDOWS
+# Without bash, Windows runs PowerShell: its `>` writes UTF-16, and Windows PowerShell drops the quotes inside arguments.
+POWERSHELL = shell_kind() == "powershell"
+WRITE_FILE = ("[IO.File]::WriteAllText('result.txt', 'acp-demo'); [Console]::Out.Write('running')" if POWERSHELL
               else "printf acp-demo > result.txt; printf running")
+# Git Bash's $$ is an MSYS process number; /proc gives the Windows one.
+OWN_PID = "cat /proc/$$/winpid" if IS_WINDOWS else "echo $$"
 PID_THEN_SLEEP = ("Set-Content command.pid $PID; [Console]::Out.Write('started'); Start-Sleep 20; "
-                  "New-Item should-not-exist" if IS_WINDOWS
-                  else "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist")
-SAVE_CWD = ("[IO.File]::WriteAllText('cwd.txt', (Get-Location).Path)" if IS_WINDOWS else "pwd > cwd.txt")
+                  "New-Item should-not-exist" if POWERSHELL
+                  else f"{OWN_PID} > command.pid; printf started; sleep 20; touch should-not-exist")
+SAVE_CWD = ("[IO.File]::WriteAllText('cwd.txt', (Get-Location).Path)" if POWERSHELL else 'cygpath -w "$PWD" > cwd.txt'
+            if IS_WINDOWS else "pwd > cwd.txt")
 
 
 class Peer:
@@ -196,7 +200,7 @@ def test_session_mcp_stdio_is_real_private_and_literal(peers, tmp_path, monkeypa
     # The host's literal ${...} must not be expanded using the agent's environment.
     monkeypatch.setenv("LOCAL_VALUE", "must-not-expand")
     args = '{"text": "from ACP"}'
-    command = (f"'{args}' | {session.own_command()} mcp call host echo -" if IS_WINDOWS
+    command = (f"'{args}' | {session.own_command()} mcp call host echo -" if POWERSHELL
                else session.own_command() + ' mcp call host echo ' + shlex.quote(args))
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Called host")]])
     configure(srv)

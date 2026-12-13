@@ -11,7 +11,7 @@ from urllib.parse import quote
 import pytest
 
 from freehand import session, workbench, workbench_state
-from freehand.runtime import auth
+from freehand.runtime import auth, osutil
 from freehand.snapshots import SnapshotError
 from repl_driver import wait_until
 from test_server import Client
@@ -203,7 +203,7 @@ def test_terminal_interaction_interrupt_and_owner_isolation(client):
         return get(client, "terminals", sid, id=tid)[1]["items"][0]["output"]
     wait_until(lambda: "term-ready" in output(), what="interactive terminal output")
     assert post(client, "terminal", sid, action="resize", id=tid, rows=40, cols=110)[0] == 200
-    sleep_cmd = "Start-Sleep 30" if os.name == "nt" else "sleep 30"
+    sleep_cmd = "Start-Sleep 30" if osutil.shell_kind() == "powershell" else "sleep 30"
     post(client, "terminal", sid, action="input", id=tid, text=sleep_cmd + eol)
     time.sleep(0.4)
     assert post(client, "terminal", sid, action="input", id=tid, text="\x03")[0] == 200

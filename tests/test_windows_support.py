@@ -78,7 +78,7 @@ def test_shellenv_windows_core_env_is_case_insensitive_and_deduplicates_set(monk
     assert "OPENAI_API_KEY" not in filtered and "EXTRA" not in filtered
 
 
-def test_tool_specs_and_environment_stay_posix_on_posix_and_powershell_on_windows(tmp_path, monkeypatch):
+def test_tool_specs_and_environment_are_bash_with_git_bash_and_powershell_without(tmp_path, monkeypatch):
     monkeypatch.setattr(osutil, "IS_WINDOWS", False)
     posix_spec = rt.tool_specs("alice")[0]
     assert posix_spec["name"] == "bash"
@@ -92,6 +92,40 @@ def test_tool_specs_and_environment_stay_posix_on_posix_and_powershell_on_window
     assert win_spec["name"] == "bash"
     assert "PowerShell" in win_spec["description"] and "pwsh" in win_spec["description"]
     assert "(commands run in PowerShell)" in session.environment(tmp_path)
+
+    # With Git Bash the model gets exactly the bash tool it gets elsewhere.
+    monkeypatch.setattr(osutil, "find_shell", lambda: r"C:\Program Files\Git\bin\bash.exe")
+    assert rt.tool_specs("alice")[0]["description"] == posix_spec["description"]
+    assert "shell: bash (Git Bash; commands run in bash -lc)" in session.environment(tmp_path)
+
+
+def test_windows_shell_prefers_git_bash_never_the_wsl_launcher_and_honors_the_override(tmp_path, monkeypatch):
+    monkeypatch.setattr(osutil, "IS_WINDOWS", True)
+    git_root = tmp_path / "Git"
+    (git_root / "cmd").mkdir(parents=True)
+    (git_root / "bin").mkdir()
+    (git_root / "cmd" / "git.exe").write_bytes(b"")
+    (git_root / "bin" / "bash.exe").write_bytes(b"")
+    system32 = tmp_path / "Windows" / "System32"
+    system32.mkdir(parents=True)
+    (system32 / "bash.exe").write_bytes(b"")
+    for var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA", "FREEHAND_SHELL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "Windows"))
+    found = {"git": str(git_root / "cmd" / "git.exe"), "bash": str(system32 / "bash.exe"),
+             "pwsh": r"C:\pwsh\pwsh.exe"}
+    monkeypatch.setattr(osutil.shutil, "which", lambda name: found.get(name))
+    assert osutil.find_shell() == str(git_root / "bin" / "bash.exe") and osutil.shell_kind() == "bash"
+    assert osutil.quote_shell_arg("it's") == "'it'\"'\"'s'"
+    # without Git, System32's bash is the WSL launcher, not a shell for Windows paths: PowerShell instead
+    del found["git"]
+    assert osutil.find_shell() == r"C:\pwsh\pwsh.exe" and osutil.shell_kind() == "powershell"
+    assert osutil.quote_shell_arg("it's") == "'it''s'"
+    found["git"] = str(git_root / "cmd" / "git.exe")
+    monkeypatch.setenv("FREEHAND_SHELL", "powershell")
+    assert osutil.shell_kind() == "powershell"
+    monkeypatch.setenv("FREEHAND_SHELL", str(tmp_path / "msys64" / "usr" / "bin" / "bash.exe"))
+    assert osutil.find_shell().endswith("bash.exe") and osutil.shell_kind() == "bash"
 
 
 def test_windows_editor_and_mcp_parsing_preserve_backslashes(monkeypatch):
@@ -152,6 +186,22 @@ def test_prepare_shell_command_measures_escaped_utf16_length_and_writes_utf8_bom
         raw = script_path.read_bytes()
         assert raw.startswith(b"\xef\xbb\xbf")
         assert "héllo 世界" in raw.decode("utf-8-sig")
+    finally:
+        if script_path is not None:
+            script_path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("cmd", ["echo hi", r"printf '%s\n' 'a\\b' '\\\\server\\share'",
+                                 'echo "héllo 世界" # ' + ('"' * 17000)])
+def test_windows_bash_commands_run_from_a_utf8_script_never_the_command_line(monkeypatch, cmd):
+    # MSYS bash halves a command line's "\\": even a short command must reach it in a file to arrive as written.
+    monkeypatch.setattr(osutil, "IS_WINDOWS", True)
+    monkeypatch.setattr(osutil, "find_shell", lambda: r"C:\Program Files\Git\bin\bash.exe")
+    argv, script_path = osutil.prepare_shell_command(cmd)
+    try:
+        assert script_path is not None
+        assert argv == [r"C:\Program Files\Git\bin\bash.exe", "-l", str(script_path).replace("\\", "/")]
+        assert script_path.read_bytes() == cmd.encode("utf-8")          # no BOM: bash would run it as a command
     finally:
         if script_path is not None:
             script_path.unlink(missing_ok=True)
@@ -219,7 +269,8 @@ def test_windows_win32_copy_sets_unicode_clipboard_with_owner_window():
 
 
 @pytest.mark.skipif(not osutil.IS_WINDOWS, reason="Native Windows PowerShell & Job Object tests")
-def test_windows_powershell_utf8_exit_codes_crlf_and_long_script(tmp_path, isolated_home):
+def test_windows_powershell_utf8_exit_codes_crlf_and_long_script(tmp_path, isolated_home, monkeypatch):
+    monkeypatch.setenv("FREEHAND_SHELL", "powershell")
     srv = FakeResponses([
         [call("bash", 1, command='Write-Output "héllo 世界"')],
         [call("bash", 2, command=f'& {osutil.quote_shell_arg(sys.executable)} -c "import sys; sys.exit(42)"')],
@@ -240,8 +291,37 @@ def test_windows_powershell_utf8_exit_codes_crlf_and_long_script(tmp_path, isola
         srv.close()
 
 
+@pytest.mark.skipif(not osutil.IS_WINDOWS or osutil.shell_kind() != "bash", reason="Git Bash on Windows")
+def test_windows_git_bash_utf8_exit_codes_crlf_cwd_and_long_script(tmp_path, isolated_home):
+    py = osutil.quote_shell_arg(sys.executable)
+    srv = FakeResponses([
+        [call("bash", 1, command=r"""printf 'héllo 世界\r\n'; cygpath -w "$PWD"; printf '%s|' 'a\\b' '\\\\srv'""")],
+        [call("bash", 2, command=f'{py} -c "import sys; sys.exit(42)"')],
+        [call("bash", 3, command="echo ok # " + ("x" * 40000))],
+        [say("all done")],
+    ])
+    try:
+        d = session.create(tmp_path, interactive=False, overrides={"api_base": srv.url})
+        (d / "task.md").write_text("check\n", encoding="utf-8")
+        a = rt.Agent(d)
+        a.log_to_stderr = False
+        assert a.run() == 0
+        outs = [it["output"] for it in a.items if it.get("type") == "function_call_output"]
+        assert "héllo 世界" in outs[0] and "\r" not in outs[0] and "[exit 0," in outs[0]
+        assert str(tmp_path) in outs[0]
+        assert r"a\\b|\\\\srv|" in outs[0]                     # backslashes arrive as written
+        assert "[exit 42," in outs[1]
+        assert "ok" in outs[2] and "[exit 0," in outs[2]
+    finally:
+        srv.close()
+
+
 @pytest.mark.skipif(not osutil.IS_WINDOWS, reason="Native Windows Job Object tree kill test")
-def test_windows_timeout_kills_descendant_process_tree(tmp_path, isolated_home):
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+def test_windows_timeout_kills_descendant_process_tree(tmp_path, isolated_home, monkeypatch, shell):
+    monkeypatch.setenv("FREEHAND_SHELL", shell)
+    if osutil.shell_kind() != shell:
+        pytest.skip(f"no {shell}")
     pid_file = tmp_path / "child.pid"
     py = osutil.quote_shell_arg(sys.executable)
     child_code = (
@@ -251,7 +331,8 @@ def test_windows_timeout_kills_descendant_process_tree(tmp_path, isolated_home):
         f"time.sleep(30)"
     )
     srv = FakeResponses([
-        [call("bash", 1, command=f"& {py} -c {osutil.quote_shell_arg(child_code)}", timeout_s=2)],
+        [call("bash", 1, command=f"{'& ' if shell == 'powershell' else ''}{py} -c "
+                                 f"{osutil.quote_shell_arg(child_code)}", timeout_s=2)],
         [say("timed out cleanly")],
     ])
     try:
@@ -272,8 +353,33 @@ def test_windows_timeout_kills_descendant_process_tree(tmp_path, isolated_home):
         srv.close()
 
 
+@pytest.mark.skipif(not osutil.IS_WINDOWS or osutil.shell_kind() != "bash", reason="Git Bash on Windows")
+def test_windows_conpty_terminal_runs_an_interactive_git_bash(tmp_path):
+    term = terminals.Terminal(tmp_path, "owner-1")
+    try:
+        term.write("echo WIN_BASH_$((6 * 7))\r")
+        end = time.time() + 12
+        while time.time() < end and "WIN_BASH_42" not in term.read()["output"]:
+            time.sleep(0.05)
+        assert "WIN_BASH_42" in term.read()["output"]
+        term.resize(36, 110)
+        term.write("sleep 30\r")
+        time.sleep(0.4)
+        term.write("\x03")
+        time.sleep(0.2)
+        term.write("echo WIN_BASH_AFTER_$((1 + 1))\r")
+        end = time.time() + 12
+        while time.time() < end and "WIN_BASH_AFTER_2" not in term.read()["output"]:
+            time.sleep(0.05)
+        assert "WIN_BASH_AFTER_2" in term.read()["output"]
+    finally:
+        term.close()
+    assert term.read()["exit"] is not None
+
+
 @pytest.mark.skipif(not osutil.IS_WINDOWS, reason="Native Windows ConPTY test")
-def test_windows_conpty_integrated_terminal_io_resize_interrupt_and_close(tmp_path):
+def test_windows_conpty_integrated_terminal_io_resize_interrupt_and_close(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_SHELL", "powershell")
     term = terminals.Terminal(tmp_path, "owner-1")
     try:
         # Build markers dynamically so echoed input alone cannot satisfy the assertions.
@@ -302,7 +408,7 @@ def test_windows_conpty_close_drains_unread_output_without_hanging(tmp_path):
     from freehand import winpty
 
     proc = winpty.ConPtyProcess(
-        [osutil.find_shell(), "-NoLogo", "-NoProfile", "-Command", "1..200 | ForEach-Object { 'line-' + $_ }"],
+        [osutil.find_powershell(), "-NoLogo", "-NoProfile", "-Command", "1..200 | ForEach-Object { 'line-' + $_ }"],
         tmp_path,
         os.environ,
     )

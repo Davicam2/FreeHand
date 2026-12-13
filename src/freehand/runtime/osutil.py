@@ -299,7 +299,7 @@ def detached_popen_kwargs() -> dict[str, Any]:
     return {"creationflags": flags}
 
 
-def create_process_job() -> int | None:
+def create_process_job(allow_breakaway: bool = True) -> int | None:
     """Create a Win32 Job Object for grouping a command and its descendants without killing detached children on
     normal exit (TerminateJobObject is called explicitly only on timeout/cancel)."""
     if not IS_WINDOWS:
@@ -308,7 +308,7 @@ def create_process_job() -> int | None:
     if not job:
         return None
     info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_BREAKAWAY_OK if allow_breakaway else 0
     if not _kernel32.SetInformationJobObject(
         job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
     ):
@@ -319,6 +319,12 @@ def create_process_job() -> int | None:
 
 _assigned_jobs_lock = threading.Lock()
 _assigned_jobs: set[int] = set()
+
+
+def create_shell_job() -> int | None:
+    """A job for a command run in the shell. MSYS bash starts Windows programs breaking away from their job where it
+    may, which would leave them running after a timeout or cancel: for bash, breaking away is not allowed."""
+    return create_process_job(allow_breakaway=shell_kind() != "bash") if IS_WINDOWS else None
 
 
 def assign_process_job(job: int | None, proc: subprocess.Popen[Any]) -> bool:
@@ -401,16 +407,79 @@ def resolve_executable(program: str) -> str:
     return shutil.which(program) or program
 
 
-def find_shell() -> str:
-    """The shell Freehand runs commands in: bash/sh on POSIX, PowerShell (pwsh preferred) on Windows."""
-    if not IS_WINDOWS:
-        return shutil.which("bash") or shutil.which("sh") or "bash"
+def _git_bash() -> str | None:
+    """Git for Windows' bash, found from git on PATH or the usual install folders."""
+    roots: list[Path] = []
+    git = shutil.which("git")
+    if git:
+        exe = Path(git).resolve()
+        roots += list(exe.parents)[:3]          # git.exe sits in cmd/, bin/ or mingw64/bin/ under the Git root
+    for var, sub in (("ProgramFiles", "Git"), ("ProgramW6432", "Git"), ("ProgramFiles(x86)", "Git"),
+                     ("LOCALAPPDATA", "Programs/Git")):
+        base = os.environ.get(var)
+        if base:
+            roots.append(Path(base) / sub)
+    for root in roots:
+        for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
+            candidate = root / rel
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def _bash_on_path() -> str | None:
+    """A bash on PATH that is a real one (MSYS2, Cygwin), not System32's WSL launcher or a Store alias."""
+    found = shutil.which("bash")
+    if not found:
+        return None
+    lowered = str(Path(found).resolve()).lower()
+    system_root = os.environ.get("SystemRoot", r"C:\Windows").lower()
+    if lowered.startswith(system_root) or "windowsapps" in lowered:
+        return None
+    return found
+
+
+def _powershell() -> str:
     for candidate in ("pwsh", "powershell.exe", "powershell"):
         found = shutil.which(candidate)
         if found:
             return found
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     return str(Path(sysroot) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+
+
+def _kind_of(path: str) -> str:
+    stem = Path(path).stem.lower()
+    return "powershell" if stem in ("pwsh", "powershell") else "bash"
+
+
+def _windows_shell(override: str) -> str:
+    """The shell for the FREEHAND_SHELL value *override*: "bash", "powershell", a path, or empty."""
+    choice = override.strip()
+    if choice.lower() in ("powershell", "pwsh"):
+        return _powershell()
+    if choice and choice.lower() != "bash":
+        return shutil.which(choice) or choice
+    # bash first, as on every other platform: the tool is bash and models write bash best. PowerShell only without it.
+    return _git_bash() or _bash_on_path() or _powershell()
+
+
+def find_shell() -> str:
+    """The shell Freehand runs commands in: bash/sh on POSIX; on Windows Git Bash, else PowerShell (FREEHAND_SHELL
+    picks one: bash, powershell or a path)."""
+    if not IS_WINDOWS:
+        return shutil.which("bash") or shutil.which("sh") or "bash"
+    return _windows_shell(os.environ.get("FREEHAND_SHELL", ""))
+
+
+def shell_kind() -> str:
+    """"bash" or "powershell": the language commands are written in."""
+    return _kind_of(find_shell()) if IS_WINDOWS else "bash"
+
+
+def find_powershell() -> str:
+    """PowerShell itself, for Windows APIs only it reaches (the clipboard), whatever shell runs commands."""
+    return _powershell()
 
 
 def shell_name() -> str:
@@ -430,16 +499,27 @@ _PS_SUFFIX = "\n$_fh_ok = $?\nif (-not $_fh_ok) { exit $(if ($LASTEXITCODE) { $L
 _WIN_CMDLINE_UTF16_LIMIT = 30000  # Margin below Win32 CreateProcessW's 32,767 UTF-16 code-unit limit.
 
 
+def _cmdline_units(argv: list[str]) -> int:
+    # Measure the escaped command line in UTF-16 code units (quotes expand and astral chars take two units).
+    return len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2
+
+
 def prepare_shell_command(cmd: str) -> tuple[list[str], Path | None]:
     """Return (argv, optional_temp_script) for executing *cmd* in the platform's shell."""
     shell = find_shell()
     if not IS_WINDOWS:
         return [shell, "-lc", cmd], None
+    if shell_kind() == "bash":
+        # Always from a file: MSYS bash splits its Windows command line by Cygwin's rules, which halve every "\\" that
+        # list2cmdline leaves as is, so a command passed with -c would not be the one the model wrote. The path goes
+        # with forward slashes, which both sides read the same way.
+        fd, name = tempfile.mkstemp(prefix="freehand-cmd-", suffix=".sh")
+        with os.fdopen(fd, "wb") as f:
+            f.write(cmd.encode("utf-8"))
+        return [shell, "-l", name.replace("\\", "/")], Path(name)
     script = _PS_PREFIX + cmd + _PS_SUFFIX
     argv = [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
-    # Measure the escaped command line in UTF-16 code units (quotes expand and astral chars take two units).
-    cmdline_utf16_units = len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2
-    if cmdline_utf16_units > _WIN_CMDLINE_UTF16_LIMIT:
+    if _cmdline_units(argv) > _WIN_CMDLINE_UTF16_LIMIT:
         fd, name = tempfile.mkstemp(prefix="freehand-cmd-", suffix=".ps1")
         with os.fdopen(fd, "wb") as f:
             # Windows PowerShell 5.1 needs a UTF-8 BOM to decode .ps1 files as UTF-8 instead of legacy ANSI.
@@ -449,10 +529,15 @@ def prepare_shell_command(cmd: str) -> tuple[list[str], Path | None]:
     return argv, None
 
 
-def quote_shell_arg(value: str) -> str:
-    if not IS_WINDOWS:
-        return shlex.quote(value)
+def quote_powershell_arg(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def quote_shell_arg(value: str) -> str:
+    """*value* quoted for the shell commands run in."""
+    if shell_kind() == "bash":
+        return shlex.quote(value)
+    return quote_powershell_arg(value)
 
 
 def prepare_shell_env(env: dict[str, str]) -> dict[str, str]:
@@ -465,6 +550,8 @@ def prepare_shell_env(env: dict[str, str]) -> dict[str, str]:
         out["PYTHONUTF8"] = "1"
     if "PYTHONIOENCODING" not in upper:
         out["PYTHONIOENCODING"] = "utf-8"
+    if shell_kind() == "bash" and "CHERE_INVOKING" not in upper:
+        out["CHERE_INVOKING"] = "1"         # MSYS2's login profile otherwise may cd to $HOME
     return out
 
 

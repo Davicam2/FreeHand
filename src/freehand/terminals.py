@@ -29,7 +29,8 @@ class Terminal:
         if os.name == "nt":
             from freehand.winpty import ConPtyProcess
             shell = osutil.find_shell()
-            self._conpty = ConPtyProcess([shell, "-NoLogo"], cwd=cwd, env=env, rows=30, cols=100)
+            argv = [shell, "-NoLogo"] if osutil.shell_kind() == "powershell" else [shell, "--login", "-i"]
+            self._conpty = ConPtyProcess(argv, cwd=cwd, env=env, rows=30, cols=100)
             self.process: Any = self._conpty
             threading.Thread(target=self._read_winpty, daemon=True, name="freehand-terminal").start()
             return

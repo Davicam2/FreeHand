@@ -291,7 +291,8 @@ def tool_specs(user: str = "root") -> list[dict[str, Any]]:
 
 
 def _tool_specs(user: str) -> list[dict[str, Any]]:
-    if _osutil.IS_WINDOWS:
+    # With Git Bash, Windows gets the same bash tool as everywhere else; PowerShell only when there is no bash.
+    if _osutil.shell_kind() == "powershell":
         shell = _osutil.shell_name()
         desc = (
             f"Run a PowerShell command ({shell}) as {user} in the workdir from config.json. Returns combined "
@@ -1540,7 +1541,7 @@ class Agent:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
         argv, tmp_script = _osutil.prepare_shell_command(cmd)
-        job = _osutil.create_process_job()
+        job = _osutil.create_shell_job()
         try:
             with open(outfile, "wb") as f:
                 f.write(f"$ {cmd}\n".encode())

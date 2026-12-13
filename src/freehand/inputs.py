@@ -217,11 +217,11 @@ def clipboard_image() -> bytes | None:
         if sys.platform == "win32":
             with tempfile.TemporaryDirectory() as tmp:
                 path = os.path.join(tmp, "clip.png")
-                ps = shutil.which("powershell.exe") or shutil.which("powershell") or osutil.find_shell()
+                ps = shutil.which("powershell.exe") or shutil.which("powershell") or osutil.find_powershell()
                 script = (
                     "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; "
                     "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
-                    f"if ($null -ne $img) {{ $img.Save({osutil.quote_shell_arg(path)}, "
+                    f"if ($null -ne $img) {{ $img.Save({osutil.quote_powershell_arg(path)}, "
                     "[System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose() }}"
                 )
                 subprocess.run([ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Sta", "-Command", script],
@@ -278,7 +278,7 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
     argv, tmp_script = osutil.prepare_shell_command(command)
     env = osutil.prepare_shell_env(dict(os.environ))
-    job = osutil.create_process_job()
+    job = osutil.create_shell_job()
     proc: Any = None
     try:
         proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

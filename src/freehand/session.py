@@ -974,9 +974,13 @@ def environment(cwd: Path) -> str:
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
     shell = osutil.shell_name()
-    shell_line = (f"shell: {shell} (commands run in PowerShell)" if osutil.IS_WINDOWS
-                  else f"shell: {shell} (commands run in bash -lc)")
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", shell_line,
+    if osutil.shell_kind() == "powershell":
+        shell_line = f"shell: {shell} (commands run in PowerShell)"
+    elif osutil.IS_WINDOWS:
+        shell_line = "shell: bash (Git Bash; commands run in bash -lc)"
+    else:
+        shell_line = f"shell: {shell} (commands run in bash -lc)"
+    lines =[f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", shell_line,
              f"date: {time.strftime('%Y-%m-%d')}"]
     root = git_root(cwd)
     if root:
@@ -1085,6 +1089,7 @@ def own_command() -> str:
         ):
             return "freehand"
     quoted = osutil.quote_shell_arg(sys.executable)
+    call = "& " if osutil.shell_kind() == "powershell" else ""     # PowerShell runs a quoted path only after &
     if getattr(sys, "frozen", False):
-        return f"& {quoted}" if osutil.IS_WINDOWS else quoted
-    return f"& {quoted} -m freehand" if osutil.IS_WINDOWS else f"{quoted} -m freehand"
+        return call + quoted
+    return f"{call}{quoted} -m freehand"

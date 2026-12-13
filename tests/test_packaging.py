@@ -191,7 +191,7 @@ def test_install_ps1_builds_from_github_source_and_honors_override(tmp_path):
     env = {k: v for k, v in os.environ.items() if k.upper() != "FREEHAND_INSTALL_SPEC"}
     path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
     env[path_key] = f"{fake};{env.get(path_key, '')}"
-    shell = osutil.find_shell()
+    shell = osutil.find_powershell()
     subprocess.run([shell, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
                    env=env, capture_output=True, text=True, encoding="utf-8", check=True)
     expected_default = "tool install --upgrade --python 3.12 git+https://github.com/microsoft/FreeHand"
