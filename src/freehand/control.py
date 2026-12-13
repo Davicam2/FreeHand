@@ -229,6 +229,8 @@ class Controller:
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
         self.closed = False
+        self.mcp_names: list[str] | None = None
+        self.mcp_refresh: str | None = None
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -347,7 +349,7 @@ class Controller:
         in the browser signs in, and a service of its own address that needs no key is not "not signed in"."""
         text = ui.plan_text(self.agent)
         if session.credentials_problem(self.agent.cfg) is None and (text.startswith("Not signed in")
-                                                                     or text.endswith("no API key")):
+                                                                     or text.endswith(("no API key", ui.NAME_A_KEY))):
             return f"Using {self.agent.cfg.get('api_base') or 'the configured service'}"
         return (text.replace("/login, or set", "sign in under Settings, or set")
                 .replace("no key: freehand login anthropic", "no key: add one under Settings"))
@@ -664,14 +666,20 @@ class Controller:
             parts.append(image_part(data))
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted) + text
+            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
             self.fresh = False
+        elif self.mcp_refresh is not None:
+            text = self.mcp_refresh + "\n\n" + text
+        self.mcp_refresh = None
         t0 = time.time()
-        try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
-        except (Cancelled, KeyboardInterrupt):
+        kept: dict[str, Any] | None = None
+
+        def stopped() -> None:
+            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
+            # another window had started meanwhile.
             # The part of a reply on screen when it was stopped stays in the conversation, for the model too: what
             # the person read and answers is what the model goes on from. A call that had ended put its own there.
+            nonlocal kept
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
             kept = said_item(self.agent.provider.name, cut) if cut else None
             if kept:
@@ -681,6 +689,10 @@ class Controller:
                 self.agent.items.append(kept)
                 self.agent.save_transcript()
                 self.agent.save_meta()
+
+        try:
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+        except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()
             with self.lock:
@@ -810,8 +822,13 @@ class Controller:
                 if self.busy:
                     self.agent.queue_message(shared)
                 else:
-                    self.agent.add_user_context(shared)
-                    self.mine()
+                    try:
+                        self.agent.add_user_context(shared)
+                    except SessionBusy:
+                        # another window runs a turn of this session: its transcript is not this one's to write now
+                        share, self.elsewhere = False, True
+                    else:
+                        self.mine()
         event = {"type": "shell", "command": command, "rc": rc, "output": clip(output.rstrip("\n")), "shared": share}
         self.emit(event)
         return event
