@@ -11,8 +11,17 @@ import time
 
 import pytest
 
-from fakes import FakeResponses, call, say
+from fakes import FakeResponses, call, pid_alive, say
 from freehand import session
+from freehand.runtime.osutil import IS_WINDOWS
+
+# The shell is PowerShell on Windows: its `>` writes UTF-16, and Windows PowerShell drops the quotes inside arguments.
+WRITE_FILE = ("[IO.File]::WriteAllText('result.txt', 'acp-demo'); [Console]::Out.Write('running')" if IS_WINDOWS
+              else "printf acp-demo > result.txt; printf running")
+PID_THEN_SLEEP = ("Set-Content command.pid $PID; [Console]::Out.Write('started'); Start-Sleep 20; "
+                  "New-Item should-not-exist" if IS_WINDOWS
+                  else "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist")
+SAVE_CWD = ("[IO.File]::WriteAllText('cwd.txt', (Get-Location).Path)" if IS_WINDOWS else "pwd > cwd.txt")
 
 
 class Peer:
@@ -127,7 +136,7 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
 
 
 def test_prompt_bash_stream_and_reload(peers, tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="printf acp-demo > result.txt; printf running")],
+    srv = FakeResponses([[call("bash", 1, command=WRITE_FILE)],
                          [say("Done ✓")], [say("Resumed")]])
     configure(srv)
     try:
@@ -154,7 +163,7 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
 
 
 def test_cancel_running_command_and_continue(peers, tmp_path):
-    command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
+    command = PID_THEN_SLEEP
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])
     configure(srv)
     try:
@@ -167,13 +176,12 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
                                  for c in m.get("params", {}).get("update", {}).get("content", [])
                                  if isinstance(c, dict)))
         pid = int((tmp_path / "command.pid").read_text())
-        os.kill(pid, 0)
+        assert pid_alive(pid)
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        assert not pid_alive(pid)
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
     finally:
@@ -187,7 +195,9 @@ def test_session_mcp_stdio_is_real_private_and_literal(peers, tmp_path, monkeypa
     script.write_text(STDIO_SERVER)
     # The host's literal ${...} must not be expanded using the agent's environment.
     monkeypatch.setenv("LOCAL_VALUE", "must-not-expand")
-    command = session.own_command() + ' mcp call host echo ' + shlex.quote('{"text": "from ACP"}')
+    args = '{"text": "from ACP"}'
+    command = (f"'{args}' | {session.own_command()} mcp call host echo -" if IS_WINDOWS
+               else session.own_command() + ' mcp call host echo ' + shlex.quote(args))
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Called host")]])
     configure(srv)
     try:
@@ -350,7 +360,7 @@ def test_eof_during_a_command_stops_it(peers, tmp_path):
 def test_two_prompts_run_concurrently_with_distinct_cwds_and_mcp(peers, tmp_path):
     from test_acp_mcp import http_server
     barrier = threading.Barrier(2)
-    command = session.own_command() + ' mcp call host echo "{}"; pwd > cwd.txt'
+    command = session.own_command() + ' mcp call host echo "{}"; ' + SAVE_CWD
 
     def first(_):
         barrier.wait(4)
@@ -449,8 +459,8 @@ def test_a_client_that_does_not_read_stdout_cannot_hold_the_agent_open():
 
 
 def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
-    import fcntl
     from freehand import acp, control
+    from freehand.runtime import osutil
     srv = FakeResponses([[say("sent the second time")]])
     configure(srv)
     out = []
@@ -473,8 +483,7 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         def taken_first(*args):
             # another Freehand process takes the session after send() found it free and before the turn locks it
             ctl.work = work
-            with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
-                fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with osutil.file_lock(osutil.session_lock_path(ctl.dir), exclusive=True, blocking=False):
                 work(*args)
 
         ctl.work = taken_first

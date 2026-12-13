@@ -76,7 +76,9 @@ def home() -> Path:
         _PRIVATE_HOMES.add(key)
         with contextlib.suppress(OSError):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
+            # Windows has no getuid and its ACLs ignore these mode bits: there the profile directory keeps it private.
+            getuid = getattr(os, "getuid", None)
+            if getuid and path.stat().st_mode & 0o077 and path.stat().st_uid == getuid():
                 path.chmod(0o700)
     return path
 

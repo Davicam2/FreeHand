@@ -304,15 +304,25 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
     return path
 
 
-def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+def _endpoint(address: Path | str) -> tuple[int, Any]:
+    """A Unix socket path, or `tcp://host:port` where the platform has no Unix sockets (the ACP broker on Windows)."""
+    text = str(address)
+    if text.startswith("tcp://"):
+        host, _, port = text[len("tcp://"):].rpartition(":")
+        return socket.AF_INET, (host, int(port))
+    return socket.AF_UNIX, text
+
+
+def _sock_call(sock_path: Path | str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
     if isinstance(timeout, bool) or not (0 < timeout < float("inf")):
         raise McpError("timeout must be a positive finite number")
     body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     buf = bytearray()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    family, target = _endpoint(sock_path)
+    with socket.socket(family, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
         try:
-            s.connect(str(sock_path))
+            s.connect(target)
             s.sendall(body)
             s.shutdown(socket.SHUT_WR)
             while chunk := s.recv(65536):

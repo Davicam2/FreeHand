@@ -395,7 +395,13 @@ class Stdio:
 
     def write(self) -> None:
         fd = sys.stdout.fileno()
-        os.set_blocking(fd, False)
+        # select() takes only sockets on Windows: there a non-blocking pipe is retried instead (Python 3.12+ can make
+        # one; before that the write blocks, and only the stall limit is lost).
+        try:
+            os.set_blocking(fd, False)
+            ready = (lambda: True) if os.name == "nt" else (lambda: bool(select.select([], [fd], [], .1)[1]))
+        except OSError:
+            ready = lambda: True                                # noqa: E731
         try:
             while not self.stopped.is_set():
                 try:
@@ -409,15 +415,49 @@ class Stdio:
                     if time.monotonic() > deadline:
                         self.stopped.set()
                         break
-                    if select.select([], [fd], [], .1)[1]:
+                    if ready():
                         try:
                             data = data[os.write(fd, data):]
                         except BlockingIOError:
+                            if os.name == "nt":
+                                time.sleep(.01)
                             continue
         except OSError:
             pass
         finally:
             self.stopped.set()                 # however the writer ends, no sender is left waiting for room
+
+
+def reader(fd: int) -> Callable[[float], bytes | None]:
+    """read(timeout): the next chunk of *fd*, b"" at its end, or None when nothing came in time. A thread does the
+    reading on Windows, where select() does not take pipes."""
+    if os.name != "nt":
+        return lambda timeout: os.read(fd, 65536) if select.select([fd], [], [], timeout)[0] else None
+    # Windows serializes synchronous I/O on a pipe, so a child that merely probes an inherited stdin while this thread
+    # reads it (git does) hangs until the client sends more. Children get NUL; the client's pipe stays ours alone.
+    private = os.dup(fd)
+    nul = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nul, fd)            # for 0-2 the C runtime also points the process's standard handle at NUL
+    os.close(nul)
+    fd = private
+    chunks: queue.Queue[bytes] = queue.Queue(maxsize=16)
+
+    def pump() -> None:
+        try:
+            while chunk := os.read(fd, 65536):
+                chunks.put(chunk)
+        except OSError:
+            pass
+        chunks.put(b"")
+
+    threading.Thread(target=pump, name="freehand-acp-stdin", daemon=True).start()
+
+    def read(timeout: float) -> bytes | None:
+        try:
+            return chunks.get(timeout=timeout)
+        except queue.Empty:
+            return None
+    return read
 
 
 def run(overrides: dict[str, Any] | None = None) -> int:
@@ -431,11 +471,11 @@ def run(overrides: dict[str, Any] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     try:
-        fd = sys.stdin.fileno()
+        read = reader(sys.stdin.fileno())
         while not wire.stopped.is_set():
-            if not select.select([fd], [], [], .1)[0]:
+            chunk = read(.1)
+            if chunk is None:
                 continue
-            chunk = os.read(fd, 65536)
             if not chunk:
                 break
             buffer += chunk
